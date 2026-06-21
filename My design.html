@@ -1,0 +1,711 @@
+import { useState, useCallback, useRef } from "react";
+
+// ─── Constants ────────────────────────────────────────────────────────────────
+
+const CORS_PROXY = "https://api.allorigins.win/get?url=";
+
+const AGENTS = [
+  { id: "colors",     label: "Color Agent",      icon: "◉", desc: "Extracting palette & semantic tokens" },
+  { id: "type",       label: "Typography Agent",  icon: "T", desc: "Parsing type scale & font stacks" },
+  { id: "layout",     label: "Layout Agent",      icon: "▦", desc: "Mapping grid, spacing & breakpoints" },
+  { id: "components", label: "Component Agent",   icon: "⬡", desc: "Cataloguing UI patterns & states" },
+  { id: "guidance",   label: "Guidance Agent",    icon: "✦", desc: "Synthesising usage rules & principles" },
+];
+
+const OUTPUTS = [
+  { id: "design_md",        label: "DESIGN.md",             ext: "md",   icon: "📄" },
+  { id: "tokens",           label: "design-tokens.json",    ext: "json", icon: "🎨" },
+  { id: "css",              label: "variables.css",         ext: "css",  icon: "💅" },
+  { id: "tailwind",         label: "tailwind.config.js",    ext: "js",   icon: "🌬" },
+  { id: "audit",            label: "audit-report.md",       ext: "md",   icon: "🔍" },
+  { id: "grounding",        label: "grounding-report.md",   ext: "md",   icon: "🔗" },
+];
+
+// ─── Helpers ──────────────────────────────────────────────────────────────────
+
+function parseColors(html, css) {
+  const colorRe = /#([0-9a-fA-F]{3,8})\b|rgba?\([^)]+\)|hsl[a]?\([^)]+\)/g;
+  const all = [...(html + css).matchAll(colorRe)].map(m => m[0]);
+  return [...new Set(all)].slice(0, 60);
+}
+
+function parseFonts(html, css) {
+  const re = /font-family\s*:\s*([^;}"']+)/gi;
+  const all = [...(html + css).matchAll(re)].map(m => m[1].trim());
+  return [...new Set(all)].slice(0, 10);
+}
+
+function parseFontSizes(css) {
+  const re = /font-size\s*:\s*([^;}"']+)/gi;
+  const all = [...css.matchAll(re)].map(m => m[1].trim());
+  return [...new Set(all)].slice(0, 20);
+}
+
+function download(filename, content) {
+  const blob = new Blob([content], { type: "text/plain" });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url; a.download = filename; a.click();
+  URL.revokeObjectURL(url);
+}
+
+// ─── API Call ─────────────────────────────────────────────────────────────────
+
+async function callClaude(systemPrompt, userContent, onChunk) {
+  const res = await fetch("https://api.anthropic.com/v1/messages", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      model: "claude-sonnet-4-6",
+      max_tokens: 1000,
+      system: systemPrompt,
+      messages: [{ role: "user", content: userContent }],
+    }),
+  });
+  const data = await res.json();
+  const text = (data.content || []).filter(b => b.type === "text").map(b => b.text).join("");
+  if (onChunk) onChunk(text);
+  return text;
+}
+
+// ─── Agent Prompts ────────────────────────────────────────────────────────────
+
+function buildAgentPrompt(agentId, url, rawData) {
+  const base = `You are the ${agentId} specialist agent inside MyDesignMD.
+URL being analysed: ${url}
+Raw HTML snippet (first 4000 chars): ${rawData.html.slice(0, 4000)}
+Detected colors: ${rawData.colors.slice(0,30).join(", ")}
+Detected fonts: ${rawData.fonts.join(", ")}
+Detected font-sizes: ${rawData.fontSizes.join(", ")}
+Page title: ${rawData.title}
+Meta description: ${rawData.metaDesc}
+
+Respond ONLY with a valid JSON object, no markdown fences, no preamble.`;
+
+  const specs = {
+    colors: `${base}
+Analyse the colour data and return JSON:
+{
+  "palette": [{"name":"string","hex":"string","usage":"string"}],
+  "semantic": {"primary":"hex","secondary":"hex","accent":"hex","background":"hex","surface":"hex","text":"hex","textMuted":"hex","border":"hex","error":"hex","success":"hex","warning":"hex"},
+  "darkMode": boolean,
+  "notes": "string"
+}`,
+    type: `${base}
+Analyse typography and return JSON:
+{
+  "displayFont": "string",
+  "bodyFont": "string",
+  "monoFont": "string or null",
+  "scale": [{"name":"string","size":"string","weight":"string","lineHeight":"string","usage":"string"}],
+  "notes": "string"
+}`,
+    layout: `${base}
+Analyse layout patterns and return JSON:
+{
+  "gridType": "string",
+  "maxWidth": "string",
+  "breakpoints": {"sm":"string","md":"string","lg":"string","xl":"string"},
+  "spacing": {"base":"string","scale":[{"name":"string","value":"string"}]},
+  "sections": ["string"],
+  "notes": "string"
+}`,
+    components: `${base}
+Identify UI components present and return JSON:
+{
+  "components": [{"name":"string","variants":["string"],"states":["string"],"notes":"string"}],
+  "patterns": ["string"],
+  "notes": "string"
+}`,
+    guidance: `${base}
+Synthesise design guidance and return JSON:
+{
+  "brandPersonality": "string",
+  "doList": ["string"],
+  "dontList": ["string"],
+  "accessibilityNotes": "string",
+  "motionGuidance": "string",
+  "iconographyStyle": "string",
+  "overallNotes": "string"
+}`,
+  };
+  return specs[agentId];
+}
+
+// ─── Output Generators ────────────────────────────────────────────────────────
+
+function generateDesignMd(url, agentResults, rawData) {
+  const { colors, type, layout, components, guidance } = agentResults;
+  const c = colors || {};
+  const t = type || {};
+  const l = layout || {};
+  const comp = components || {};
+  const g = guidance || {};
+
+  return `# Design System — ${rawData.title || url}
+
+> Auto-generated by **MyDesignMD** · Source: ${url}
+
+---
+
+## 1 · Brand Personality
+
+${g.brandPersonality || "_Not extracted_"}
+
+---
+
+## 2 · Colour Palette
+
+| Name | Hex | Usage |
+|------|-----|-------|
+${(c.palette || []).map(p => `| ${p.name} | \`${p.hex}\` | ${p.usage} |`).join("\n")}
+
+### Semantic Tokens
+
+| Token | Value |
+|-------|-------|
+${Object.entries(c.semantic || {}).map(([k, v]) => `| \`--color-${k}\` | \`${v}\` |`).join("\n")}
+
+Dark mode support: **${c.darkMode ? "Yes" : "Not detected"}**
+
+${c.notes ? `> ${c.notes}` : ""}
+
+---
+
+## 3 · Typography
+
+| Role | Font | Size | Weight | Line-height | Usage |
+|------|------|------|--------|-------------|-------|
+${(t.scale || []).map(s => `| ${s.name} | ${t.displayFont || ""} | ${s.size} | ${s.weight} | ${s.lineHeight} | ${s.usage} |`).join("\n")}
+
+- **Display:** ${t.displayFont || "_unknown_"}
+- **Body:** ${t.bodyFont || "_unknown_"}
+- **Mono:** ${t.monoFont || "none"}
+
+${t.notes ? `> ${t.notes}` : ""}
+
+---
+
+## 4 · Layout & Spacing
+
+- **Grid:** ${l.gridType || "_unknown_"}
+- **Max width:** ${l.maxWidth || "_unknown_"}
+
+### Breakpoints
+
+| Name | Value |
+|------|-------|
+${Object.entries(l.breakpoints || {}).map(([k, v]) => `| ${k} | ${v} |`).join("\n")}
+
+### Spacing Scale
+
+${(l.spacing?.scale || []).map(s => `- \`${s.name}\` → \`${s.value}\``).join("\n")}
+
+${l.notes ? `> ${l.notes}` : ""}
+
+---
+
+## 5 · Components
+
+${(comp.components || []).map(c => `### ${c.name}\n- **Variants:** ${(c.variants || []).join(", ")}\n- **States:** ${(c.states || []).join(", ")}\n- ${c.notes}`).join("\n\n")}
+
+**Patterns detected:** ${(comp.patterns || []).join(", ")}
+
+---
+
+## 6 · Usage Guidance
+
+### Do ✓
+${(g.doList || []).map(d => `- ${d}`).join("\n")}
+
+### Don't ✗
+${(g.dontList || []).map(d => `- ${d}`).join("\n")}
+
+### Accessibility
+${g.accessibilityNotes || "_See audit report_"}
+
+### Motion
+${g.motionGuidance || "_Not specified_"}
+
+### Iconography
+${g.iconographyStyle || "_Not specified_"}
+
+---
+
+_Generated ${new Date().toISOString()} · MyDesignMD_
+`;
+}
+
+function generateTokens(agentResults) {
+  const c = agentResults.colors?.semantic || {};
+  const t = agentResults.type || {};
+  const l = agentResults.layout || {};
+
+  const tokens = {
+    color: Object.fromEntries(Object.entries(c).map(([k, v]) => [k, { value: v, type: "color" }])),
+    typography: {
+      fontDisplay: { value: t.displayFont || "sans-serif", type: "fontFamily" },
+      fontBody: { value: t.bodyFont || "sans-serif", type: "fontFamily" },
+      fontMono: { value: t.monoFont || "monospace", type: "fontFamily" },
+    },
+    spacing: Object.fromEntries((l.spacing?.scale || []).map(s => [s.name, { value: s.value, type: "spacing" }])),
+  };
+  return JSON.stringify(tokens, null, 2);
+}
+
+function generateCSS(agentResults) {
+  const c = agentResults.colors?.semantic || {};
+  const t = agentResults.type || {};
+  const l = agentResults.layout || {};
+  const lines = [
+    "/* Auto-generated by MyDesignMD */",
+    "",
+    ":root {",
+    "  /* Colors */",
+    ...Object.entries(c).map(([k, v]) => `  --color-${k}: ${v};`),
+    "",
+    "  /* Typography */",
+    `  --font-display: ${t.displayFont || "sans-serif"};`,
+    `  --font-body: ${t.bodyFont || "sans-serif"};`,
+    `  --font-mono: ${t.monoFont || "monospace"};`,
+    "",
+    "  /* Spacing */",
+    ...(l.spacing?.scale || []).map(s => `  --space-${s.name}: ${s.value};`),
+    "}",
+  ];
+  return lines.join("\n");
+}
+
+function generateTailwind(agentResults) {
+  const c = agentResults.colors?.semantic || {};
+  const t = agentResults.type || {};
+  const l = agentResults.layout || {};
+
+  return `/** @type {import('tailwindcss').Config} */
+// Auto-generated by MyDesignMD
+module.exports = {
+  content: ["./src/**/*.{js,jsx,ts,tsx,html}"],
+  theme: {
+    extend: {
+      colors: {
+${Object.entries(c).map(([k, v]) => `        '${k}': '${v}',`).join("\n")}
+      },
+      fontFamily: {
+        display: ['${(t.displayFont || "sans-serif").split(",")[0].trim()}', 'sans-serif'],
+        body: ['${(t.bodyFont || "sans-serif").split(",")[0].trim()}', 'sans-serif'],
+        mono: ['${(t.monoFont || "monospace").split(",")[0].trim()}', 'monospace'],
+      },
+      maxWidth: {
+        site: '${l.maxWidth || "1280px"}',
+      },
+      screens: {
+${Object.entries(l.breakpoints || {}).map(([k, v]) => `        '${k}': '${v}',`).join("\n")}
+      },
+    },
+  },
+  plugins: [],
+};`;
+}
+
+function generateAudit(url, agentResults, rawData) {
+  const g = agentResults.guidance || {};
+  const c = agentResults.colors || {};
+  return `# Audit Report — ${url}
+
+> Generated by MyDesignMD · ${new Date().toISOString()}
+
+## Accessibility
+
+${g.accessibilityNotes || "No specific accessibility notes extracted."}
+
+## Colour Contrast
+
+${(c.palette || []).slice(0, 5).map(p => `- **${p.name}** (\`${p.hex}\`): ${p.usage}`).join("\n")}
+
+## Typography Legibility
+
+${(agentResults.type?.scale || []).map(s => `- **${s.name}** (${s.size}/${s.lineHeight}): ${s.usage}`).join("\n")}
+
+## Component Coverage
+
+${(agentResults.components?.components || []).map(c => `- ✓ ${c.name}`).join("\n")}
+
+## Recommendations
+
+${(g.doList || []).map(d => `- ✓ ${d}`).join("\n")}
+
+${(g.dontList || []).map(d => `- ✗ ${d}`).join("\n")}
+`;
+}
+
+function generateGrounding(url, rawData) {
+  return `# Grounding Report — ${url}
+
+> Generated by MyDesignMD · ${new Date().toISOString()}
+
+## Source Evidence
+
+- **URL:** ${url}
+- **Page Title:** ${rawData.title || "_not found_"}
+- **Meta Description:** ${rawData.metaDesc || "_not found_"}
+- **Colors detected:** ${rawData.colors.length}
+- **Font stacks detected:** ${rawData.fonts.length}
+- **Font sizes detected:** ${rawData.fontSizes.length}
+
+## Raw Colour Samples
+
+\`\`\`
+${rawData.colors.join("  ")}
+\`\`\`
+
+## Raw Font Stacks
+
+\`\`\`
+${rawData.fonts.join("\n")}
+\`\`\`
+
+## HTML Sample (first 1000 chars)
+
+\`\`\`html
+${rawData.html.slice(0, 1000)}
+\`\`\`
+`;
+}
+
+// ─── UI Components ────────────────────────────────────────────────────────────
+
+function AgentRow({ agent, status, result }) {
+  const states = {
+    idle:    { dot: "bg-zinc-700",    label: "Waiting" },
+    running: { dot: "bg-amber-400 animate-pulse", label: "Running" },
+    done:    { dot: "bg-emerald-400", label: "Done" },
+    error:   { dot: "bg-red-400",     label: "Error" },
+  };
+  const s = states[status] || states.idle;
+
+  return (
+    <div className="flex items-center gap-3 py-2.5 border-b border-zinc-800 last:border-0">
+      <span className="text-zinc-400 font-mono w-5 text-center text-sm">{agent.icon}</span>
+      <div className="flex-1">
+        <div className="text-sm font-medium text-zinc-200">{agent.label}</div>
+        <div className="text-xs text-zinc-500">{agent.desc}</div>
+      </div>
+      <div className="flex items-center gap-2">
+        <span className={`w-2 h-2 rounded-full ${s.dot}`} />
+        <span className="text-xs text-zinc-500 w-14 text-right">{s.label}</span>
+      </div>
+    </div>
+  );
+}
+
+function OutputTab({ output, content, active, onClick }) {
+  return (
+    <button
+      onClick={onClick}
+      className={`flex items-center gap-1.5 px-3 py-1.5 text-xs font-mono rounded-md whitespace-nowrap transition-colors ${
+        active
+          ? "bg-zinc-700 text-zinc-100"
+          : "text-zinc-500 hover:text-zinc-300"
+      }`}
+    >
+      <span>{output.icon}</span>
+      {output.label}
+    </button>
+  );
+}
+
+// ─── Main App ─────────────────────────────────────────────────────────────────
+
+export default function MyDesignMD() {
+  const [url, setUrl] = useState("");
+  const [phase, setPhase] = useState("idle"); // idle | fetching | running | done | error
+  const [agentStatuses, setAgentStatuses] = useState({});
+  const [agentResults, setAgentResults] = useState({});
+  const [outputs, setOutputs] = useState({});
+  const [rawData, setRawData] = useState(null);
+  const [activeTab, setActiveTab] = useState("design_md");
+  const [error, setError] = useState("");
+  const [log, setLog] = useState([]);
+  const abortRef = useRef(false);
+
+  const addLog = (msg) => setLog(l => [...l, `[${new Date().toLocaleTimeString()}] ${msg}`]);
+
+  const setAgentStatus = (id, status) =>
+    setAgentStatuses(s => ({ ...s, [id]: status }));
+
+  const run = useCallback(async () => {
+    if (!url.trim()) return;
+    abortRef.current = false;
+    setPhase("fetching");
+    setError("");
+    setLog([]);
+    setAgentStatuses({});
+    setAgentResults({});
+    setOutputs({});
+
+    // Step 1: Fetch HTML
+    addLog(`Fetching ${url}`);
+    let html = "";
+    let css = "";
+    try {
+      const proxyUrl = `${CORS_PROXY}${encodeURIComponent(url)}`;
+      const resp = await fetch(proxyUrl);
+      const json = await resp.json();
+      html = json.contents || "";
+      addLog(`Fetched ${html.length} chars of HTML`);
+    } catch (e) {
+      addLog(`CORS proxy failed, using stub HTML`);
+      html = `<html><head><title>${url}</title></head><body></body></html>`;
+    }
+
+    // Extract CSS links and fetch them
+    try {
+      const parser = new DOMParser();
+      const doc = parser.parseFromString(html, "text/html");
+      const links = [...doc.querySelectorAll('link[rel="stylesheet"]')]
+        .map(l => l.href)
+        .filter(Boolean)
+        .slice(0, 3);
+      addLog(`Found ${links.length} stylesheets`);
+      for (const link of links) {
+        try {
+          const r = await fetch(`${CORS_PROXY}${encodeURIComponent(link)}`);
+          const j = await r.json();
+          css += (j.contents || "") + "\n";
+        } catch (_) {}
+      }
+      // Also extract inline styles
+      const styles = [...doc.querySelectorAll("style")].map(s => s.textContent).join("\n");
+      css += styles;
+    } catch (_) {}
+
+    // Parse raw signals
+    const parser2 = new DOMParser();
+    const doc2 = parser2.parseFromString(html, "text/html");
+    const colors = parseColors(html, css);
+    const fonts  = parseFonts(html, css);
+    const fontSizes = parseFontSizes(css);
+    const title  = doc2.querySelector("title")?.textContent || "";
+    const metaDesc = doc2.querySelector("meta[name='description']")?.getAttribute("content") || "";
+
+    const rd = { html, css, colors, fonts, fontSizes, title, metaDesc };
+    setRawData(rd);
+    addLog(`Parsed: ${colors.length} colors, ${fonts.length} fonts`);
+
+    setPhase("running");
+
+    // Step 2: Run agents sequentially
+    const results = {};
+    for (const agent of AGENTS) {
+      if (abortRef.current) break;
+      setAgentStatus(agent.id, "running");
+      addLog(`Running ${agent.label}…`);
+      try {
+        const prompt = buildAgentPrompt(agent.id, url, rd);
+        const raw = await callClaude(
+          "You are a specialist design extraction agent. Respond ONLY with valid JSON, no markdown fences or extra text.",
+          prompt
+        );
+        let parsed;
+        try {
+          const clean = raw.replace(/```[a-z]*/gi, "").replace(/```/g, "").trim();
+          parsed = JSON.parse(clean);
+        } catch (_) {
+          parsed = { _raw: raw, notes: "Parse error — see raw" };
+        }
+        results[agent.id] = parsed;
+        setAgentResults(r => ({ ...r, [agent.id]: parsed }));
+        setAgentStatus(agent.id, "done");
+        addLog(`${agent.label} ✓`);
+      } catch (e) {
+        setAgentStatus(agent.id, "error");
+        addLog(`${agent.label} ✗ ${e.message}`);
+        results[agent.id] = {};
+      }
+    }
+
+    // Step 3: Generate outputs
+    addLog("Generating output files…");
+    const outs = {
+      design_md: generateDesignMd(url, results, rd),
+      tokens:    generateTokens(results),
+      css:       generateCSS(results),
+      tailwind:  generateTailwind(results),
+      audit:     generateAudit(url, results, rd),
+      grounding: generateGrounding(url, rd),
+    };
+    setOutputs(outs);
+    setActiveTab("design_md");
+    setPhase("done");
+    addLog("Done ✓");
+  }, [url]);
+
+  const downloadAll = () => {
+    const map = { design_md: "DESIGN.md", tokens: "design-tokens.json", css: "variables.css", tailwind: "tailwind.config.js", audit: "audit-report.md", grounding: "grounding-report.md" };
+    Object.entries(outputs).forEach(([k, v]) => download(map[k], v));
+  };
+
+  return (
+    <div style={{ background: "#0a0a0a", minHeight: "100vh", color: "#e4e4e7", fontFamily: "'Inter', system-ui, sans-serif" }}>
+      {/* Header */}
+      <div style={{ borderBottom: "1px solid #18181b", padding: "16px 24px", display: "flex", alignItems: "center", justifyContent: "space-between" }}>
+        <div style={{ display: "flex", alignItems: "center", gap: "10px" }}>
+          <div style={{ width: 28, height: 28, background: "linear-gradient(135deg, #6366f1, #8b5cf6)", borderRadius: 6, display: "flex", alignItems: "center", justifyContent: "center", fontSize: 13, fontWeight: 700, color: "#fff" }}>M</div>
+          <span style={{ fontWeight: 600, fontSize: 15, letterSpacing: "-0.02em" }}>MyDesignMD</span>
+          <span style={{ background: "#27272a", color: "#71717a", fontSize: 10, padding: "2px 7px", borderRadius: 4, fontFamily: "monospace" }}>v1.0</span>
+        </div>
+        <div style={{ fontSize: 12, color: "#52525b" }}>URL → Design System</div>
+      </div>
+
+      <div style={{ maxWidth: 960, margin: "0 auto", padding: "32px 24px" }}>
+
+        {/* URL Input */}
+        <div style={{ marginBottom: 32 }}>
+          <div style={{ fontSize: 11, color: "#6366f1", fontFamily: "monospace", marginBottom: 8, letterSpacing: "0.08em" }}>TARGET URL</div>
+          <div style={{ display: "flex", gap: 8 }}>
+            <input
+              value={url}
+              onChange={e => setUrl(e.target.value)}
+              onKeyDown={e => e.key === "Enter" && phase === "idle" && run()}
+              placeholder="https://stripe.com"
+              style={{
+                flex: 1, background: "#111", border: "1px solid #27272a", borderRadius: 8,
+                padding: "11px 14px", fontSize: 14, color: "#e4e4e7", outline: "none",
+                fontFamily: "monospace",
+              }}
+            />
+            <button
+              onClick={phase === "done" ? () => { setPhase("idle"); setUrl(""); } : run}
+              disabled={phase === "fetching" || phase === "running"}
+              style={{
+                padding: "11px 22px", borderRadius: 8, border: "none", cursor: phase === "fetching" || phase === "running" ? "not-allowed" : "pointer",
+                background: phase === "fetching" || phase === "running" ? "#27272a" : "linear-gradient(135deg, #6366f1, #8b5cf6)",
+                color: phase === "fetching" || phase === "running" ? "#52525b" : "#fff",
+                fontSize: 14, fontWeight: 600, whiteSpace: "nowrap", transition: "opacity 0.15s",
+              }}
+            >
+              {phase === "fetching" ? "Fetching…" : phase === "running" ? "Analysing…" : phase === "done" ? "New URL" : "Analyse →"}
+            </button>
+          </div>
+          {error && <div style={{ color: "#f87171", fontSize: 12, marginTop: 8 }}>{error}</div>}
+        </div>
+
+        {/* Two-column: Agents + Log */}
+        {(phase !== "idle") && (
+          <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 16, marginBottom: 24 }}>
+            {/* Agents */}
+            <div style={{ background: "#111", border: "1px solid #1c1c1e", borderRadius: 10, overflow: "hidden" }}>
+              <div style={{ padding: "10px 14px", borderBottom: "1px solid #1c1c1e", fontSize: 10, color: "#52525b", fontFamily: "monospace", letterSpacing: "0.1em" }}>SPECIALIST AGENTS</div>
+              <div style={{ padding: "0 14px" }}>
+                {AGENTS.map(a => (
+                  <AgentRow key={a.id} agent={a} status={agentStatuses[a.id] || "idle"} result={agentResults[a.id]} />
+                ))}
+              </div>
+            </div>
+
+            {/* Log */}
+            <div style={{ background: "#111", border: "1px solid #1c1c1e", borderRadius: 10, overflow: "hidden", display: "flex", flexDirection: "column" }}>
+              <div style={{ padding: "10px 14px", borderBottom: "1px solid #1c1c1e", fontSize: 10, color: "#52525b", fontFamily: "monospace", letterSpacing: "0.1em" }}>PIPELINE LOG</div>
+              <div style={{ flex: 1, padding: "10px 14px", overflow: "auto", maxHeight: 230 }}>
+                {log.map((l, i) => (
+                  <div key={i} style={{ fontSize: 11, fontFamily: "monospace", color: "#52525b", lineHeight: 1.7 }}>
+                    <span style={{ color: "#3f3f46" }}>{l.split("]")[0]}]</span>
+                    <span style={{ color: l.includes("✓") ? "#4ade80" : l.includes("✗") ? "#f87171" : "#71717a" }}>{l.split("]").slice(1).join("]")}</span>
+                  </div>
+                ))}
+                {phase === "running" && <div style={{ fontSize: 11, fontFamily: "monospace", color: "#6366f1" }} className="animate-pulse">▌</div>}
+              </div>
+            </div>
+          </div>
+        )}
+
+        {/* Outputs */}
+        {phase === "done" && (
+          <div style={{ background: "#111", border: "1px solid #1c1c1e", borderRadius: 10, overflow: "hidden" }}>
+            {/* Tab bar */}
+            <div style={{ padding: "10px 14px", borderBottom: "1px solid #1c1c1e", display: "flex", alignItems: "center", justifyContent: "space-between", flexWrap: "wrap", gap: 8 }}>
+              <div style={{ display: "flex", gap: 4, flexWrap: "wrap" }}>
+                {OUTPUTS.map(o => (
+                  <button
+                    key={o.id}
+                    onClick={() => setActiveTab(o.id)}
+                    style={{
+                      display: "flex", alignItems: "center", gap: 5,
+                      padding: "4px 10px", borderRadius: 6, border: "none", cursor: "pointer",
+                      fontSize: 11, fontFamily: "monospace", transition: "background 0.1s",
+                      background: activeTab === o.id ? "#27272a" : "transparent",
+                      color: activeTab === o.id ? "#e4e4e7" : "#52525b",
+                    }}
+                  >
+                    {o.icon} {o.label}
+                  </button>
+                ))}
+              </div>
+              <div style={{ display: "flex", gap: 8 }}>
+                <button
+                  onClick={() => {
+                    const o = OUTPUTS.find(x => x.id === activeTab);
+                    if (o) download(o.label, outputs[activeTab] || "");
+                  }}
+                  style={{ padding: "4px 12px", borderRadius: 6, border: "1px solid #27272a", background: "transparent", color: "#a1a1aa", fontSize: 11, cursor: "pointer" }}
+                >
+                  ↓ Download
+                </button>
+                <button
+                  onClick={downloadAll}
+                  style={{ padding: "4px 12px", borderRadius: 6, border: "none", background: "#6366f1", color: "#fff", fontSize: 11, cursor: "pointer", fontWeight: 600 }}
+                >
+                  ↓ Download All
+                </button>
+              </div>
+            </div>
+
+            {/* Content */}
+            <div style={{ padding: 0 }}>
+              <pre style={{
+                margin: 0, padding: "16px 20px", fontSize: 11, lineHeight: 1.8,
+                fontFamily: "'JetBrains Mono', 'Fira Code', monospace",
+                color: "#a1a1aa", overflowX: "auto", maxHeight: 480,
+                background: "transparent", whiteSpace: "pre-wrap", wordBreak: "break-word",
+              }}>
+                {outputs[activeTab] || ""}
+              </pre>
+            </div>
+          </div>
+        )}
+
+        {/* Idle state */}
+        {phase === "idle" && (
+          <div style={{ textAlign: "center", padding: "60px 0" }}>
+            <div style={{ fontSize: 36, marginBottom: 16 }}>⬡</div>
+            <div style={{ fontSize: 14, color: "#52525b", maxWidth: 360, margin: "0 auto", lineHeight: 1.7 }}>
+              Enter any public URL above. Five specialist agents will extract its design system and generate a complete package of files ready for your codebase.
+            </div>
+            <div style={{ display: "flex", justifyContent: "center", gap: 8, marginTop: 24, flexWrap: "wrap" }}>
+              {["stripe.com", "linear.app", "vercel.com", "tailwindcss.com"].map(ex => (
+                <button
+                  key={ex}
+                  onClick={() => setUrl(`https://${ex}`)}
+                  style={{ padding: "6px 14px", borderRadius: 6, border: "1px solid #27272a", background: "transparent", color: "#52525b", fontSize: 12, cursor: "pointer", fontFamily: "monospace" }}
+                >
+                  {ex}
+                </button>
+              ))}
+            </div>
+          </div>
+        )}
+      </div>
+
+      <style>{`
+        * { box-sizing: border-box; }
+        input::placeholder { color: #3f3f46; }
+        input:focus { border-color: #6366f1 !important; }
+        @keyframes pulse { 0%,100% { opacity:1 } 50% { opacity:0.3 } }
+        .animate-pulse { animation: pulse 1.5s ease-in-out infinite; }
+        ::-webkit-scrollbar { width: 4px; height: 4px; }
+        ::-webkit-scrollbar-track { background: #111; }
+        ::-webkit-scrollbar-thumb { background: #27272a; border-radius: 2px; }
+      `}</style>
+    </div>
+  );
+}
